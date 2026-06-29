@@ -1,279 +1,296 @@
 #include "../../EHY26_MAS_0618_Boot/XSdk_api.h"
 #include "../include.h"
-#include "XSdk_Config.h"
+#include "XSdk_Eep.h"
 
-#define XSDK_RESULT_OK      0U
-#define XSDK_RESULT_FAILED  1U
+/*============================================================================
+ * Internal helpers
+ *============================================================================*/
 
-static uint8 XSdk_Eep_CheckDataRange(uint32 address, uint32 len)
+static uint8 Eep_CheckBootRange(uint32 address, uint32 len)
 {
-    uint32 endAddr;
+    uint32 end;
 
     if (len == 0U)
     {
-        return XSDK_RESULT_FAILED;
+        return EEP_RESULT_FAIL;
     }
 
-    if (address >= XSDK_EEP_DATA_SIZE)
+    if (address >= EEP_BOOT_LOGIC_SIZE)
     {
-        return XSDK_RESULT_FAILED;
+        return EEP_RESULT_FAIL;
     }
 
-    endAddr = address + len;
-    if ((endAddr < address) || (endAddr > XSDK_EEP_DATA_SIZE))
+    end = address + len;
+    if ((end < address) || (end > EEP_BOOT_LOGIC_SIZE))
     {
-        return XSDK_RESULT_FAILED;
+        return EEP_RESULT_FAIL;
     }
 
-    return XSDK_RESULT_OK;
+    return EEP_RESULT_OK;
 }
 
-static uint8 XSdk_CryptoNvm_CheckRange(uint32 address, uint32 len)
+static uint8 Eep_AddrInZone(uint32 addr, uint32 len, uint32 zoneOff, uint32 zoneSize)
 {
-    uint32 endAddr;
+    uint32 end;
 
     if (len == 0U)
     {
-        return XSDK_RESULT_FAILED;
+        return 0U;
     }
 
-    if (address >= XSDK_CRYPTO_NVM_SIZE)
+    if (addr < zoneOff)
     {
-        return XSDK_RESULT_FAILED;
+        return 0U;
     }
 
-    endAddr = address + len;
-    if ((endAddr < address) || (endAddr > XSDK_CRYPTO_NVM_SIZE))
+    if (addr >= (zoneOff + zoneSize))
     {
-        return XSDK_RESULT_FAILED;
+        return 0U;
     }
 
-    return XSDK_RESULT_OK;
+    end = addr + len;
+    if ((end < addr) || (end > (zoneOff + zoneSize)))
+    {
+        return 0U;
+    }
+
+    return 1U;
 }
 
-static void XSdk_PackPageBuffer(const uint8 *byteBuf, INT32U *wordBuf)
+static uint8 Eep_IsBootPage(uint16 page)
 {
-    uint32 i;
-
-    for (i = 0U; i < (XSDK_FLASH_PAGE_SIZE / 4U); i++)
+    if (page < EEP_BOOT_START_PAGE)
     {
-        wordBuf[i] = (INT32U)byteBuf[(i * 4U)]
-                   | ((INT32U)byteBuf[(i * 4U) + 1U] << 8)
-                   | ((INT32U)byteBuf[(i * 4U) + 2U] << 16)
-                   | ((INT32U)byteBuf[(i * 4U) + 3U] << 24);
+        return 0U;
     }
+
+    if (page >= (EEP_BOOT_START_PAGE + (EEP_BOOT_LOGIC_SIZE / EEP_FLASH_PAGE_SIZE)))
+    {
+        return 0U;
+    }
+
+    return 1U;
 }
 
-static uint8 XSdk_FlashPageUpdate(uint16 page, uint32 pageOffset, const uint8 *src, uint32 len)
+static uint8 Eep_ErasePages(uint16 startPage, uint16 pageCount)
 {
-    static INT32U pageWordBuf[XSDK_FLASH_PAGE_SIZE / 4U];
-    uint8 pageByteBuf[XSDK_FLASH_PAGE_SIZE];
-    uint32 i;
+    uint16 i;
 
-    if ((pageOffset + len) > XSDK_FLASH_PAGE_SIZE)
+    for (i = 0U; i < pageCount; i++)
     {
-        return XSDK_RESULT_FAILED;
+        if (!Eep_IsBootPage((uint16)(startPage + i)))
+        {
+            return EEP_RESULT_FAIL;
+        }
+
+        System_WatchDog_Free();
+
+        if (CMD_SUCCESS != System_Flash_Erase_Page((INT16U)(startPage + i), 1U))
+        {
+            return EEP_RESULT_FAIL;
+        }
     }
 
-    System_Flash_Read_INT8U((INT32U)page * XSDK_FLASH_PAGE_SIZE, XSDK_FLASH_PAGE_SIZE, pageByteBuf);
+    return EEP_RESULT_OK;
+}
+
+/*
+ * Write bytes to already-erased flash.
+ * Length is rounded up to 8-byte alignment inside System_Flash_Write_8NByte.
+ */
+static uint8 Eep_ProgramBytes(INT32U physAddr, const uint8 *src, uint32 len)
+{
+    System_WatchDog_Free();
+
+    if (CMD_SUCCESS != System_Flash_Write_8NByte(physAddr, len, (INT8U *)src))
+    {
+        return EEP_RESULT_FAIL;
+    }
+
+    return EEP_RESULT_OK;
+}
+
+/*
+ * Update one flash page:
+ *   read page -> patch bytes -> erase page -> program full page
+ */
+static uint8 Eep_UpdatePage(uint16 page, uint32 pageOffset, const uint8 *src, uint32 len)
+{
+    uint8 pageBuf[EEP_FLASH_PAGE_SIZE];
+    INT32U physAddr;
+    uint32 i;
+
+    if (!Eep_IsBootPage(page))
+    {
+        return EEP_RESULT_FAIL;
+    }
+
+    if ((pageOffset + len) > EEP_FLASH_PAGE_SIZE)
+    {
+        return EEP_RESULT_FAIL;
+    }
+
+    physAddr = (INT32U)page * EEP_FLASH_PAGE_SIZE;
+
+    System_Flash_Read_INT8U(physAddr, EEP_FLASH_PAGE_SIZE, pageBuf);
 
     for (i = 0U; i < len; i++)
     {
-        pageByteBuf[pageOffset + i] = src[i];
+        pageBuf[pageOffset + i] = src[i];
     }
 
-    System_WatchDog_Free();
-
-    if (CMD_SUCCESS != System_Flash_Erase_Page(page, 1U))
+    if (Eep_ErasePages(page, 1U) != EEP_RESULT_OK)
     {
-        return XSDK_RESULT_FAILED;
+        return EEP_RESULT_FAIL;
     }
 
-    XSdk_PackPageBuffer(pageByteBuf, pageWordBuf);
-
-    System_WatchDog_Free();
-
-    if (CMD_SUCCESS != System_Flash_Write_Page(page, 1U, pageWordBuf))
+    if (Eep_ProgramBytes(physAddr, pageBuf, EEP_FLASH_PAGE_SIZE) != EEP_RESULT_OK)
     {
-        return XSDK_RESULT_FAILED;
+        return EEP_RESULT_FAIL;
     }
 
-    return XSDK_RESULT_OK;
+    return EEP_RESULT_OK;
 }
 
-static uint8 XSdk_FlashRegionWrite(uint32 flashBase, uint32 regionSize,
-                                   uint32 address, const uint8 *source, uint32 len)
+static uint8 Eep_BootWrite(uint32 logicAddr, const uint8 *src, uint32 len)
 {
     uint32 remain;
     uint32 offset;
-    uint32 absAddr;
+    INT32U physAddr;
     uint16 page;
     uint32 pageOffset;
     uint32 chunk;
-
-    if ((source == NULL) || (len == 0U))
-    {
-        return XSDK_RESULT_FAILED;
-    }
-
-    if ((address >= regionSize) || ((address + len) > regionSize))
-    {
-        return XSDK_RESULT_FAILED;
-    }
 
     remain = len;
     offset = 0U;
 
     while (remain > 0U)
     {
-        absAddr = flashBase + address + offset;
-        page = (uint16)(absAddr / XSDK_FLASH_PAGE_SIZE);
-        pageOffset = absAddr % XSDK_FLASH_PAGE_SIZE;
-        chunk = XSDK_FLASH_PAGE_SIZE - pageOffset;
+        physAddr   = EEP_BOOT_PHYS_BASE + logicAddr + offset;
+        page       = (uint16)(physAddr / EEP_FLASH_PAGE_SIZE);
+        pageOffset = physAddr % EEP_FLASH_PAGE_SIZE;
+        chunk      = EEP_FLASH_PAGE_SIZE - pageOffset;
 
         if (chunk > remain)
         {
             chunk = remain;
         }
 
-        if (XSdk_FlashPageUpdate(page, pageOffset, &source[offset], chunk) != XSDK_RESULT_OK)
+        if (Eep_UpdatePage(page, pageOffset, &src[offset], chunk) != EEP_RESULT_OK)
         {
-            return XSDK_RESULT_FAILED;
+            return EEP_RESULT_FAIL;
         }
 
         offset += chunk;
         remain -= chunk;
     }
 
-    return XSDK_RESULT_OK;
+    return EEP_RESULT_OK;
 }
 
-static uint8 XSdk_FlashRegionRead(uint32 flashBase, uint32 regionSize,
-                                  uint32 address, uint8 *destination, uint32 len)
-{
-    if ((destination == NULL) || (len == 0U))
-    {
-        return XSDK_RESULT_FAILED;
-    }
-
-    if ((address >= regionSize) || ((address + len) > regionSize))
-    {
-        return XSDK_RESULT_FAILED;
-    }
-
-    System_Flash_Read_INT8U(flashBase + address, len, destination);
-    return XSDK_RESULT_OK;
-}
-
-static uint8 XSdk_FlashRegionErase(uint32 flashBase, uint32 regionSize, uint32 address, uint32 len)
-{
-    uint32 endAddr;
-    uint32 absStart;
-    uint32 absEnd;
-    uint16 startPage;
-    uint16 pageCount;
-
-    if (len == 0U)
-    {
-        return XSDK_RESULT_FAILED;
-    }
-
-    if ((address >= regionSize) || ((address + len) > regionSize))
-    {
-        return XSDK_RESULT_FAILED;
-    }
-
-    absStart = flashBase + address;
-    endAddr = address + len;
-    absEnd = flashBase + endAddr - 1U;
-
-    startPage = (uint16)(absStart / XSDK_FLASH_PAGE_SIZE);
-    pageCount = (uint16)((absEnd / XSDK_FLASH_PAGE_SIZE) - startPage + 1U);
-
-    if ((startPage < XSDK_EEP_FLASH_START_PAGE) ||
-        ((startPage + pageCount) > (XSDK_EEP_FLASH_START_PAGE + (XSDK_EEP_FLASH_SIZE / XSDK_FLASH_PAGE_SIZE))))
-    {
-        return XSDK_RESULT_FAILED;
-    }
-
-    System_WatchDog_Free();
-
-    if (CMD_SUCCESS != System_Flash_Erase_Page(startPage, pageCount))
-    {
-        return XSDK_RESULT_FAILED;
-    }
-
-    return XSDK_RESULT_OK;
-}
-
-void Crypto_NVM_Init(void)
-{
-    /* Flash-emulated NVM needs no extra hardware init. */
-}
+/*============================================================================
+ * SDK EEPROM interfaces (Boot zone only, 1:1 mapping)
+ *============================================================================*/
 
 uint8 Eep_Read(uint32 address, uint8 *destination, uint32 len)
 {
-    if (XSdk_Eep_CheckDataRange(address, len) != XSDK_RESULT_OK)
+    if ((destination == NULL) || (Eep_CheckBootRange(address, len) != EEP_RESULT_OK))
     {
-        return XSDK_RESULT_FAILED;
+        return EEP_RESULT_FAIL;
     }
 
-    return XSdk_FlashRegionRead(XSDK_EEP_FLASH_BASE_ADDR, XSDK_EEP_DATA_SIZE,
-                                address, destination, len);
+    System_Flash_Read_INT8U(EEP_BOOT_PHYS_BASE + address, len, destination);
+    return EEP_RESULT_OK;
 }
 
 uint8 Eep_Write(uint32 address, const uint8 *source, uint32 len)
 {
-    if (XSdk_Eep_CheckDataRange(address, len) != XSDK_RESULT_OK)
+    if ((source == NULL) || (Eep_CheckBootRange(address, len) != EEP_RESULT_OK))
     {
-        return XSDK_RESULT_FAILED;
+        return EEP_RESULT_FAIL;
     }
 
-    return XSdk_FlashRegionWrite(XSDK_EEP_FLASH_BASE_ADDR, XSDK_EEP_DATA_SIZE,
-                                 address, source, len);
+    return Eep_BootWrite(address, source, len);
 }
 
-uint8 Crypto_NVM_Read(uint32 address, uint8 *destination, uint32 len)
+/*
+ * Erase Boot EEPROM range.
+ * Erased bytes read as 0xFF.
+ */
+uint8 Eep_Erase(uint32 address, uint32 len)
 {
-    if (XSdk_CryptoNvm_CheckRange(address, len) != XSDK_RESULT_OK)
+    INT32U absStart;
+    INT32U absEnd;
+    uint16 startPage;
+    uint16 pageCount;
+    uint16 i;
+    uint8 pageBuf[EEP_FLASH_PAGE_SIZE];
+    uint32 pageBase;
+    uint32 copyLen;
+
+    if (Eep_CheckBootRange(address, len) != EEP_RESULT_OK)
     {
-        return XSDK_RESULT_FAILED;
+        return EEP_RESULT_FAIL;
     }
 
-    return XSdk_FlashRegionRead(XSDK_EEP_FLASH_BASE_ADDR + XSDK_CRYPTO_NVM_OFFSET,
-                                XSDK_CRYPTO_NVM_SIZE, address, destination, len);
-}
+    absStart  = EEP_BOOT_PHYS_BASE + address;
+    absEnd    = EEP_BOOT_PHYS_BASE + address + len - 1U;
+    startPage = (uint16)(absStart / EEP_FLASH_PAGE_SIZE);
+    pageCount = (uint16)((absEnd / EEP_FLASH_PAGE_SIZE) - startPage + 1U);
 
-uint8 Crypto_NVM_Write(uint32 address, const uint8 *source, uint32 len)
-{
-    if (XSdk_CryptoNvm_CheckRange(address, len) != XSDK_RESULT_OK)
+    for (i = 0U; i < pageCount; i++)
     {
-        return XSDK_RESULT_FAILED;
+        uint16 page = (uint16)(startPage + i);
+        uint32 eraseOff;
+        uint32 eraseLen;
+
+        if (!Eep_IsBootPage(page))
+        {
+            return EEP_RESULT_FAIL;
+        }
+
+        pageBase = (uint32)page * EEP_FLASH_PAGE_SIZE;
+
+        if (pageCount == 1U)
+        {
+            eraseOff = address % EEP_FLASH_PAGE_SIZE;
+            eraseLen = len;
+        }
+        else if (i == 0U)
+        {
+            eraseOff = absStart % EEP_FLASH_PAGE_SIZE;
+            eraseLen = EEP_FLASH_PAGE_SIZE - eraseOff;
+        }
+        else if (i == (pageCount - 1U))
+        {
+            eraseOff = 0U;
+            eraseLen = (absEnd % EEP_FLASH_PAGE_SIZE) + 1U;
+        }
+        else
+        {
+            eraseOff = 0U;
+            eraseLen = EEP_FLASH_PAGE_SIZE;
+        }
+
+        System_Flash_Read_INT8U(pageBase, EEP_FLASH_PAGE_SIZE, pageBuf);
+
+        for (copyLen = 0U; copyLen < eraseLen; copyLen++)
+        {
+            pageBuf[eraseOff + copyLen] = 0xFFU;
+        }
+
+        if (Eep_ErasePages(page, 1U) != EEP_RESULT_OK)
+        {
+            return EEP_RESULT_FAIL;
+        }
+
+        if (Eep_ProgramBytes(pageBase, pageBuf, EEP_FLASH_PAGE_SIZE) != EEP_RESULT_OK)
+        {
+            return EEP_RESULT_FAIL;
+        }
     }
 
-    return XSdk_FlashRegionWrite(XSDK_EEP_FLASH_BASE_ADDR + XSDK_CRYPTO_NVM_OFFSET,
-                                 XSDK_CRYPTO_NVM_SIZE, address, source, len);
-}
-
-uint8 Crypto_NVM_Erase(uint32 address, uint32 len)
-{
-    if (XSdk_CryptoNvm_CheckRange(address, len) != XSDK_RESULT_OK)
-    {
-        return XSDK_RESULT_FAILED;
-    }
-
-    return XSdk_FlashRegionErase(XSDK_EEP_FLASH_BASE_ADDR + XSDK_CRYPTO_NVM_OFFSET,
-                                 XSDK_CRYPTO_NVM_SIZE, address, len);
-}
-
-uint32 Crypto_GetRootKeyComponent1Addr(void)
-{
-    return XSDK_EEP_FLASH_BASE_ADDR + XSDK_CRYPTO_NVM_OFFSET + XSDK_CRYPTO_ROOT_KEY_COMP1_OFF;
-}
-
-uint32 Crypto_GetRootKeyComponent2Addr(void)
-{
-    return XSDK_EEP_FLASH_BASE_ADDR + XSDK_CRYPTO_NVM_OFFSET + XSDK_CRYPTO_ROOT_KEY_COMP2_OFF;
+    return EEP_RESULT_OK;
 }
 
 uint8 Eep_RecoverEccFault(uint32 errorAddress)
@@ -281,41 +298,85 @@ uint8 Eep_RecoverEccFault(uint32 errorAddress)
     uint32 absAddr;
     uint16 page;
     uint32 pageOffset;
-    static INT32U pageWordBuf[XSDK_FLASH_PAGE_SIZE / 4U];
-    uint8 pageByteBuf[XSDK_FLASH_PAGE_SIZE];
+    uint8 pageBuf[EEP_FLASH_PAGE_SIZE];
+    INT32U physAddr;
     uint32 i;
 
-    if (errorAddress >= XSDK_EEP_DATA_SIZE)
+    if (errorAddress >= EEP_BOOT_LOGIC_SIZE)
     {
-        return XSDK_RESULT_FAILED;
+        return EEP_RESULT_FAIL;
     }
 
-    absAddr = XSDK_EEP_FLASH_BASE_ADDR + errorAddress;
-    page = (uint16)(absAddr / XSDK_FLASH_PAGE_SIZE);
-    pageOffset = absAddr % XSDK_FLASH_PAGE_SIZE;
+    absAddr    = EEP_BOOT_PHYS_BASE + errorAddress;
+    page       = (uint16)(absAddr / EEP_FLASH_PAGE_SIZE);
+    pageOffset = absAddr % EEP_FLASH_PAGE_SIZE;
+    physAddr   = (INT32U)page * EEP_FLASH_PAGE_SIZE;
 
-    System_Flash_Read_INT8U((INT32U)page * XSDK_FLASH_PAGE_SIZE, XSDK_FLASH_PAGE_SIZE, pageByteBuf);
+    System_Flash_Read_INT8U(physAddr, EEP_FLASH_PAGE_SIZE, pageBuf);
 
-    for (i = pageOffset; i < XSDK_FLASH_PAGE_SIZE; i++)
+    for (i = pageOffset; i < EEP_FLASH_PAGE_SIZE; i++)
     {
-        pageByteBuf[i] = 0xFFU;
+        pageBuf[i] = 0xFFU;
     }
 
-    System_WatchDog_Free();
-
-    if (CMD_SUCCESS != System_Flash_Erase_Page(page, 1U))
+    if (Eep_ErasePages(page, 1U) != EEP_RESULT_OK)
     {
-        return XSDK_RESULT_FAILED;
+        return EEP_RESULT_FAIL;
     }
 
-    XSdk_PackPageBuffer(pageByteBuf, pageWordBuf);
-
-    System_WatchDog_Free();
-
-    if (CMD_SUCCESS != System_Flash_Write_Page(page, 1U, pageWordBuf))
+    if (Eep_ProgramBytes(physAddr, pageBuf, EEP_FLASH_PAGE_SIZE) != EEP_RESULT_OK)
     {
-        return XSDK_RESULT_FAILED;
+        return EEP_RESULT_FAIL;
     }
 
-    return XSDK_RESULT_OK;
+    return EEP_RESULT_OK;
+}
+
+/*============================================================================
+ * Crypto NVM (optional, stored in App EEPROM physical region)
+ * Boot should not use Eep_* to touch this area.
+ *============================================================================*/
+
+#define EEP_CRYPTO_LOGIC_SIZE       512U
+
+void Crypto_NVM_Init(void)
+{
+}
+
+uint8 Crypto_NVM_Read(uint32 address, uint8 *destination, uint32 len)
+{
+    if ((destination == NULL) ||
+        !Eep_AddrInZone(address, len, 0U, EEP_CRYPTO_LOGIC_SIZE))
+    {
+        return EEP_RESULT_FAIL;
+    }
+
+    System_Flash_Read_INT8U(EEP_APP_PHYS_BASE + address, len, destination);
+    return EEP_RESULT_OK;
+}
+
+uint8 Crypto_NVM_Write(uint32 address, const uint8 *source, uint32 len)
+{
+    /* Implement with same page RMW if Boot needs to write crypto keys. */
+    (void)address;
+    (void)source;
+    (void)len;
+    return EEP_RESULT_FAIL;
+}
+
+uint8 Crypto_NVM_Erase(uint32 address, uint32 len)
+{
+    (void)address;
+    (void)len;
+    return EEP_RESULT_FAIL;
+}
+
+uint32 Crypto_GetRootKeyComponent1Addr(void)
+{
+    return EEP_APP_PHYS_BASE;
+}
+
+uint32 Crypto_GetRootKeyComponent2Addr(void)
+{
+    return EEP_APP_PHYS_BASE + 256U;
 }
