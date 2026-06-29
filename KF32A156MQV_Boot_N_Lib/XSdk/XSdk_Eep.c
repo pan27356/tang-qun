@@ -64,7 +64,7 @@ static uint8 Eep_IsBootPage(uint16 page)
         return 0U;
     }
 
-    if (page >= (EEP_BOOT_START_PAGE + (EEP_BOOT_LOGIC_SIZE / EEP_FLASH_PAGE_SIZE)))
+    if (page >= (EEP_BOOT_START_PAGE + EEP_BOOT_PAGE_COUNT))
     {
         return 0U;
     }
@@ -333,8 +333,8 @@ uint8 Eep_RecoverEccFault(uint32 errorAddress)
 }
 
 /*============================================================================
- * Crypto NVM (optional, stored in App EEPROM physical region)
- * Boot should not use Eep_* to touch this area.
+ * Crypto NVM (optional, stored in reserved 1KB page, page 511)
+ * Boot Eep_* does not touch App EEPROM or reserved area.
  *============================================================================*/
 
 #define EEP_CRYPTO_LOGIC_SIZE       512U
@@ -351,7 +351,7 @@ uint8 Crypto_NVM_Read(uint32 address, uint8 *destination, uint32 len)
         return EEP_RESULT_FAIL;
     }
 
-    System_Flash_Read_INT8U(EEP_APP_PHYS_BASE + address, len, destination);
+    System_Flash_Read_INT8U(EEP_RESERVED_PHYS_BASE + address, len, destination);
     return EEP_RESULT_OK;
 }
 
@@ -373,10 +373,10 @@ uint8 Crypto_NVM_Erase(uint32 address, uint32 len)
 
 uint32 Crypto_GetRootKeyComponent1Addr(void)
 {
-    return EEP_APP_PHYS_BASE;
+    return EEP_RESERVED_PHYS_BASE;
 }
 
 uint32 Crypto_GetRootKeyComponent2Addr(void)
 {
-    return EEP_APP_PHYS_BASE + 256U;
+    return EEP_RESERVED_PHYS_BASE + 256U;
 }
