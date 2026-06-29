@@ -13,16 +13,19 @@
 
 /*
 LIN端口定义：
-	RX --- PE9 --- AF3   UART2
-	TX --- PE8 --- AF3   UART2
-	SLP -- PE7 --- GPIO
+	RX --- PF12 --- AF3   USART0
+	TX --- PF10 --- AF3   USART0
+	EN  -- PF8  --- GPIO   (LIN收发器使能)
 */
 
-#define  THIS_LIN_UART		USART2_SFR
-#define  THIS_LIN_UART_INT	INT_USART2
+#define  THIS_LIN_UART		USART0_SFR
+#define  THIS_LIN_UART_INT	INT_USART0
 
-#define  LIN_SLP_PORT		GPIOE_SFR
-#define  LIN_SLP_PIN		GPIO_PIN_MASK_7
+#define  LIN_SLP_PORT		GPIOF_SFR
+#define  LIN_SLP_PIN		GPIO_PIN_MASK_8
+
+#define  LIN_TX_PIN			GPIO_PIN_MASK_10
+#define  LIN_RX_PIN			GPIO_PIN_MASK_12
 
 #define  THIS_LIN_UART_SEND_BUF_LEN		10
 
@@ -42,8 +45,7 @@ static INT8U  LIN_Hw_Drv_Send_Buf			// 串口发送数据缓存
 *******************************************************************************/
 BOOL LIN_Hw_Drv_Is_Factory_Recovery_Mode(void)
 {
-	PCLK_CTL0_Peripheral_Clock_Enable(PCLK_CTL0_GPIOECLKEN, TRUE);	// GPIOE时钟开启
-	PCLK_CTL0_Peripheral_Clock_Enable(PCLK_CTL0_GPIOGCLKEN, TRUE);	// GPIOG时钟开启
+	PCLK_CTL0_Peripheral_Clock_Enable(PCLK_CTL0_GPIOFCLKEN, TRUE);	// GPIOF时钟开启
 
 	/* 配置 Pxy作为输出模式参数 */
 	GPIO_InitTypeDef GPIO_InitStructure;
@@ -58,10 +60,10 @@ BOOL LIN_Hw_Drv_Is_Factory_Recovery_Mode(void)
 	GPIO_Configuration(LIN_SLP_PORT, &GPIO_InitStructure);
 
 	GPIO_InitStructure.m_Mode = GPIO_MODE_IN;           	// 初始化 GPIO方向为输入
-	GPIO_InitStructure.m_Pin  = GPIO_PIN_MASK_9;			// Rx PE9
-	GPIO_Configuration(GPIOE_SFR, &GPIO_InitStructure);
+	GPIO_InitStructure.m_Pin  = LIN_RX_PIN;				// Rx PF12
+	GPIO_Configuration(GPIOF_SFR, &GPIO_InitStructure);
 
-	// LIN_CS 设置为高电平
+	// LIN收发器使能 设置为高电平
 	GPIO_Set_Output_Data_Bits(LIN_SLP_PORT, LIN_SLP_PIN, Bit_SET);
 
 	// 延时10mS
@@ -69,7 +71,7 @@ BOOL LIN_Hw_Drv_Is_Factory_Recovery_Mode(void)
 	while(!System_Check_Tout_Is_Tout());
 
 	// 检测Rx引脚是否为高电平
-	if (GPIO_Read_Input_Data_Bit(GPIOE_SFR, GPIO_PIN_MASK_9) == Bit_SET)
+	if (GPIO_Read_Input_Data_Bit(GPIOF_SFR, LIN_RX_PIN) == Bit_SET)
 	{
 		return FALSE;
 	}
@@ -79,7 +81,7 @@ BOOL LIN_Hw_Drv_Is_Factory_Recovery_Mode(void)
 	while(!System_Check_Tout_Is_Tout());
 
 	// 再次检测Rx引脚是否为高电平
-	if (GPIO_Read_Input_Data_Bit(GPIOE_SFR, GPIO_PIN_MASK_9) == Bit_SET)
+	if (GPIO_Read_Input_Data_Bit(GPIOF_SFR, LIN_RX_PIN) == Bit_SET)
 	{
 		return FALSE;
 	}
@@ -99,14 +101,15 @@ BOOL LIN_Hw_Drv_Is_Factory_Recovery_Mode(void)
 *******************************************************************************/
 void LIN_Hw_Drv_Port_Init(void)
 {
-	PCLK_CTL0_Peripheral_Clock_Enable(PCLK_CTL0_GPIOECLKEN, TRUE);	// GPIOE时钟开启
-	PCLK_CTL0_Peripheral_Clock_Enable(PCLK_CTL0_GPIOGCLKEN, TRUE);	// GPIOG时钟开启
+	PCLK_CTL0_Peripheral_Clock_Enable(PCLK_CTL0_GPIOFCLKEN, TRUE);	// GPIOF时钟开启
 
-	GPIO_Write_Mode_Bits(GPIOE_SFR, GPIO_PIN_MASK_8, GPIO_MODE_RMP);// 重映射IO口功能模式
-	GPIO_Pin_RMP_Config (GPIOE_SFR, GPIO_Pin_Num_8,  GPIO_RMP_AF3);	// 重映射功能3
+	GPIO_Write_Mode_Bits(GPIOF_SFR, LIN_TX_PIN, GPIO_MODE_RMP);	// 重映射IO口功能模式
+	GPIO_Pin_RMP_Config (GPIOF_SFR, GPIO_Pin_Num_10, GPIO_RMP_AF3);	// PF10 -> USART0 TX
 
-	GPIO_Write_Mode_Bits(GPIOE_SFR, GPIO_PIN_MASK_9, GPIO_MODE_RMP);// 重映射IO口功能模式
-	GPIO_Pin_RMP_Config (GPIOE_SFR, GPIO_Pin_Num_9,  GPIO_RMP_AF3);	// 重映射功能3
+	GPIO_Write_Mode_Bits(GPIOF_SFR, LIN_RX_PIN, GPIO_MODE_RMP);	// 重映射IO口功能模式
+	GPIO_Pin_RMP_Config (GPIOF_SFR, GPIO_Pin_Num_12, GPIO_RMP_AF3);	// PF12 -> USART0 RX
+
+	GPIO_Pull_Up_Enable(GPIOF_SFR, LIN_RX_PIN, TRUE);				// RX内部上拉，空闲为高
 
 	/* 配置 Pxy作为输出模式参数 */
 	GPIO_InitTypeDef GPIO_InitStructure;
@@ -270,13 +273,13 @@ BOOL LIN_Hw_Drv_Send(INT8U* Buf, INT8U Len)
 
 
 /*******************************************************************************
-*函数名      	：_USART1_exception
+*函数名      	：_USART0_exception
 *函数功能  	：LIN 中断服务函数
 *函数参数    	：无
 *函数返回值	：无
 *说明		：无
 *******************************************************************************/
-void __attribute__((interrupt)) _USART2_exception (void)
+void __attribute__((interrupt)) _USART0_exception (void)
 {
 	INT8U Recv_Temp;
 
